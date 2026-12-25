@@ -145,8 +145,12 @@ function plantInit(){
   vec3 L=normalize(vec3(-.46,-.72,.83)),H=normalize(L+normalize(e-w));
   float sun=dot(L,N),ao=(.59+.41*smoothstep(.0,.13,p.y*o.y))*c.a;
   float light=(.48+.65*max(0.,sun)+.15*max(0.,-sun))*ao*uv.z;
-  albedo=c.rgb*light;
-  gloss=vec2(pow(max(dot(N,H),0.),24.)*.123*ao,light);
+  float edge=pow(1.-abs(clamp(dot(N,normalize(e-w)),-1.,1.)),2.);
+  float through=max(0.,-sun)*.27+edge*.078;
+  float hue=sin(42.*o.x+21.*o.z+uv.z*3.);
+  albedo=c.rgb*(vec3(.945,1.,1.)+hue*vec3(.076,.019,-.068))*light+vec3(.52,.64,.12)*through*ao*uv.z;
+  albedo+=vec3(.007,.021,.018)*(1.-ao);
+  gloss=vec2(pow(max(dot(N,H),0.),18.)*.165*ao,light);
   v=vec4(uv.xy,uv.w,r.z);
   gl_Position=m*vec4(w,1.);
  }`;
@@ -156,7 +160,7 @@ function plantInit(){
   vec4 t=texture2D(leafMap,v.xy);
   vec3 base=mix(albedo,vec3(.88,.91,.61)*gloss.y,t.b*v.z*v.w);
   vec3 ink=base*(t.r*1.48)+vec3(.31,.34,.158)*t.g*gloss.y;
-  gl_FragColor=vec4(ink+vec3(.83,.95,.78)*gloss.x*(.39+t.a),1.);
+  gl_FragColor=vec4(ink+vec3(.84,.95,.91)*gloss.x*(.31+t.a)+base*(t.a-.5)*.23,1.);
  }`;
  for(const [type,code] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
   const s=gl.createShader(type);gl.shaderSource(s,code);gl.compileShader(s);
@@ -255,166 +259,442 @@ function visitorButtons(add){
  add('旅客動線',visitors,()=>{visitors=!visitors;paused=false;walkTick=0},'side');
  if(!visitors)return;
  add(paused?'繼續行走':'暫停行走',null,()=>{paused=!paused;walkTick=0});
- add('近看旅客',null,()=>{yaw=-.32;pit=.085;dist=8.4;T=[cv.clientWidth<700?4.17:6,-.85,.69]})
+ add('近看旅客',null,()=>{yaw=-.38;pit=.14;dist=cv.clientWidth<700?8.35:9.45;T=[cv.clientWidth<700?4.6:5.6,-2.32,1.08]});
+ add('廊道全景',null,()=>{yaw=-.64;pit=.49;dist=cv.clientWidth<700?16:15;T=[cv.clientWidth<700?5.4:7.6,-3.25,.63]})
 }
-// 等速通行兩列，內側一列每隔 12 m 減速、轉身觀看及起步，所有停留點避開中央開口。
+
+const tours=[
+ // 身高係數、輪廓、髮型、髮色、膚色、上衣、下裝、版型、配件、印花、旅行箱
+ [1.025,0,0,0,1,'d6e6df','9d7759','short','pack',0],
+ [.935,1,3,0,1,'d75f53','d75f53','dress','hat',3],
+ [.96,1,1,1,0,'fff1de','507a98','jeans','tote',0],
+ [.97,1,2,2,0,'fbefe7','ba8255','midi','sling',2],
+ [.98,1,4,0,2,'71b2ae','f9e8d6','wide','pack',0],
+ [.97,1,3,1,0,'fcf0d9','fcf0d9','dress','hat',4],
+ [.93,1,2,0,1,'f59b78','9dbdd0','jeans','sling',0,'92b7ae'],
+ [.955,1,1,2,0,'f4e3d4','bd664c','midi','tote',1],
+ [1.03,0,0,2,1,'538598','ddd6c0','jeans','pack',2,'52798c'],
+ [1,1,4,1,2,'8aada0','8aada0','dress','sling',3],
+ [.95,1,2,0,0,'ffdbb2','718fa8','short','pack',0],
+ [.985,1,3,2,1,'b7cfdd','fcf5e6','wide','hat',1,'bd7154'],
+ [1.055,0,0,0,0,'e5d8bf','596e75','jeans','pack',0],
+ [.97,1,3,0,0,'5d9aaf','5d9aaf','dress','sling',3,'d9ae7c'],
+ [.95,1,1,1,1,'ffe5c3','567b99','jeans','tote',2],
+ [.99,1,4,2,1,'fff5e5','cf8668','midi','hat',0,'859da7'],
+ [.95,1,2,0,0,'e89588','ede0ca','wide','sling',1],
+ [1.02,0,0,1,2,'e6b172','556075','short','pack',2],
+ [.94,1,3,2,0,'67868e','67868e','dress','tote',4],
+ [.965,1,1,0,1,'ebd0ac','6589a1','jeans','pack',0,'a97569'],
+ [1.055,0,0,1,0,'a9c9c4','cfc1a3','jeans','sling',1]
+];
+// 同行者共用行進距離，各自改變腳步、相對位置和視線。單位為 m、s。
+const parties=[[2.27,1,5,3],[14.6,1,8,1],[24.9,1,9,2],[39.4,1,11,2],[8.16,-1,13,2],[20.8,-1,15,1],[31.5,-1,16,3],[44.2,-1,19,2]];
 function itineraries(t){
- const list=[];
- for(let i=0;i<8;i++){
-  const s=i%2?-1:1,v=i%2?1.14:1.30;
-  const x=((i%2?9.55:2.91)+Math.floor(i/2)*12.5+s*t*v%50+50)%50;
-  list.push({id:i,x:x>47?x-50:x,y:(s==1?-2.03:-2.96)+.065*Math.sin(x*.61+i),face:s==1?0:Math.PI,d:s*((i%2?9.55:2.91)+Math.floor(i/2)*12.5)+t*v,move:1,look:0,bag:i%3!=1})
+ const list=[],ease=v=>{v=sat(v);return v*v*(3-2*v)},loop=x=>((x+3)%51+51)%51-3;
+ for(const [origin,s,id,num] of parties){
+  const d=t*(s==1?1.09:1.18)+.16*Math.sin(.85*t+id);
+  for(let j=0;j<num;j++){
+   const k=id+j,off=[0,-.56,.34][j]+.16*Math.sin(1.15*t+k*2.8);
+   const x=loop(origin+s*(d+off)),y=(s>0?-2.36:-4.54)-j*.704+.053*Math.sin(t*.97+k);
+   const turn=ease((Math.cos(1.18*t+id*.81+.42*j)+.18)*1.35);
+   let gaze=num===1?.14*Math.sin(.8*t+k):(.12+turn*.90)*s*(j===0||j===1&&num===3&&Math.sin(.51*t)>0?-1:1);
+   if(num===1&&s<0)gaze-=.42*turn;
+   list.push({id:k,x,y,face:s==1?0:Math.PI,d:d+off,move:1,look:0,gaze,chat:num>1?turn:0})
+  }
  }
- // 兩端 1 秒用等加速度過渡，步伐相位取自實際位移。
- for(let i=0;i<4;i++){
-  const a=t+13.7+i*19.6,k=Math.floor(a/16),u=a%16;
-  const d=u<1?.5*u*u:u<12?u-.5:u<13?12-.5*(13-u)**2:12;
-  const move=sat(Math.min(u,13-u)),fade=v=>v*v*(3-2*v);
-  const look=fade(sat((u-12.2)*1.18))*fade(sat((16.55-u)*1.18))+(u<.55?fade(sat((.55-u)*1.18)):0);
-  const x=(39.65+12*k+d)%48;
-  list.push({id:8+i,x:x>46?x-48:x,y:-1.19-.09*move,face:Math.PI*.5*look,d:12*k+d,move,look,bag:false})
+ for(const [id,start,count] of [[0,13.45,2],[2,32,1],[3,53,2]]){
+  const a=t+start,k=Math.floor(a/16),u=a%16,dist=u<1?.5*u*u:u<12?u-.5:u<13?12-.5*(13-u)**2:12;
+  for(let j=0;j<count;j++){
+   const look=ease((u-11.85-.28*j)*.85)*(1-ease((u-15.25)*.78))+(u<.53?1-ease((u+.75)*.78):0);
+   const d=k*12+dist-j*.86,move=sat(Math.min(u,13-u));
+   const x=((39.65+d+2)%48)-2,y=-1.17-.45*j-.085*move+.033*Math.sin(t+id);
+   const gaze=(count===2?(j?1:-1)*(.28+.33*Math.sin(t*1.3+id))*(2*look-1):0)+.19*Math.sin(.8*t+id);
+   list.push({id:id+j,x,y,face:look*Math.PI/2,d,move,look,gaze,chat:count===2?.5:0})
+  }
  }
  return list
 }
-function crowdInit(){
- const prog=gl.createProgram();
- for(const [t,src] of [[gl.VERTEX_SHADER,`attribute vec3 p,n;attribute vec4 a,b,c,r;uniform mat4 m;varying vec4 color;
- void main(){
-  vec4 q=vec4(p,1.);vec3 w=vec3(dot(a,q),dot(b,q),dot(c,q));
-  vec3 A=vec3(a.x,b.x,c.x),B=vec3(a.y,b.y,c.y),C=vec3(a.z,b.z,c.z);
-  vec3 h=n/vec3(dot(A,A),dot(B,B),dot(C,C));
-  vec3 N=normalize(vec3(dot(a.xyz,h),dot(b.xyz,h),dot(c.xyz,h)));
-  float l=.62+.4*max(0.,dot(N,normalize(vec3(-.38,-.55,.86))))+.12*N.z;
-  color=vec4(r.rgb*l,r.a<0.?(-r.a)*(1.-p.z):r.a);gl_Position=m*vec4(w,1.);
- }`],[gl.FRAGMENT_SHADER,`precision mediump float;varying vec4 color;void main(){gl_FragColor=color;}`]]){
-  const sh=gl.createShader(t);gl.shaderSource(sh,src);gl.compileShader(sh);
-  if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));
-  gl.attachShader(prog,sh);gl.deleteShader(sh)
+
+function travelProgram(v,f){
+ const p=gl.createProgram();
+ for(const [t,src] of [[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){
+  const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));gl.attachShader(p,s);gl.deleteShader(s)
  }
- ;['p','n','a','b','c','r'].forEach((n,j)=>gl.bindAttribLocation(prog,j,n));
- gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
+ ;['p','n','a','b','c','r'].forEach((name,j)=>gl.bindAttribLocation(p,j,name));
+ gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));return p
+}
+function crowdInit(){
+ const prog=travelProgram(`attribute vec4 p,n,a,b,c,r;uniform mat4 m;uniform mediump float mirror;
+ varying vec4 color;varying vec3 uv;varying float alt;
+ void main(){
+  vec4 q=vec4(p.xyz,1.);vec3 w=vec3(dot(a,q),dot(b,q),dot(c,q));
+  vec3 A=vec3(a.x,b.x,c.x),B=vec3(a.y,b.y,c.y),C=vec3(a.z,b.z,c.z);
+  vec3 h=n.xyz/vec3(dot(A,A),dot(B,B),dot(C,C));
+  vec3 N=normalize(vec3(dot(a.xyz,h),dot(b.xyz,h),dot(c.xyz,h)));
+  float sun=dot(N,normalize(vec3(-.44,-.52,.84)));
+  float l=.73+.29*sun+.06*N.z+.11*max(0.,-N.y);
+  l*=.925+.055*N.z+.042*max(0.,-N.y);vec3 light=vec3(l)+vec3(-.02,0.,.025)*(1.-sun);
+  color=vec4(r.a<0.?r.rgb:r.rgb*light,r.a<0.?(-r.a)*pow(1.-p.z,1.65):1.);
+  uv=vec3(p.w,n.w,r.a);alt=w.z;
+  gl_Position=m*vec4(w.xy,w.z*mirror,1.);
+ }`,`precision mediump float;varying vec4 color;varying vec3 uv;varying float alt;uniform mediump float mirror;
+ void main(){
+  vec3 col=color.rgb;vec2 q=uv.xy;float kind=uv.z;
+  if(kind>0.5){
+   if(kind<1.5){float a=fract(q.y*13.);col*=mix(vec3(.25,.36,.47),vec3(1.),smoothstep(.235,.30,a));}
+   else if(kind<2.5){col*=.89+.11*smoothstep(.22,.38,abs(fract(q.x*22.)-.5));}
+   else if(kind<4.5){
+    vec2 xy=q*vec2(13.,10.);xy.x+=.5*mod(floor(xy.y),2.);
+    vec2 pt=fract(xy)-.5;float t=length(pt);
+    float flower=kind<3.5?.16+.055*cos(atan(pt.y,pt.x)*5.):.115;
+    col=mix(col,kind<3.5?vec3(1.,.93,.77):vec3(.15,.32,.45),.84*(1.-smoothstep(flower-.03,flower+.01,t)));
+    if(kind<3.5&&t<.06)col=vec3(.85,.5,.1);
+   }else if(kind<5.5){col*=.94+.047*sin(q.x*255.+q.y*3.)+.03*cos(q.x*102.);col+=.042*pow(max(0.,sin(4.*q.y)),5.);}
+   else if(kind<6.5){col*=.93+.05*cos(87.*q.y)+.036*sin(q.x*318.);}
+   else if(kind<7.5){col*=.88+.1*cos(69.*q.x);}
+   else if(kind<8.5){
+    float f=min(q.x,1.-q.x),y=q.y;
+    float cheek=exp(-dot(vec2((f-.092)*24.,(y-.334)*10.),vec2((f-.092)*24.,(y-.334)*10.)));
+    float lid=exp(-pow(abs(f-.063)*24.,2.)-pow(abs(y-.478)*15.,2.));
+    col*=1.-.12*lid-.15*smoothstep(.56,.76,y)-.13*(1.-smoothstep(.0,.18,y));
+    col+=vec3(.045,-.054,-.033)*cheek;
+   }else if(kind<9.5){
+    col*=.91+.087*smoothstep(.0,.24,q.y)+.04*cos(q.x*20.+2.*q.y);
+   }else{col*=.80+.20*smoothstep(.0,.28,q.y);}
+  
+  }
+  if(mirror<0.){gl_FragColor=vec4(col,1.-smoothstep(.04,1.68,alt));return;}
+  gl_FragColor=vec4(col,color.a);
+ }`);
  const V=[],I=[],shapes={};
- // 以不同截面建構衣物、四肢、頭部、行李箱。截面格式為高度、半徑、前後偏移。
- function lathe(name,profile,power=1,N=12){
-  const first=I.length;
-  for(let j=0;j<profile.length;j++){
-   const [z,r,x=0]=profile[j],lo=profile[Math.max(0,j-1)],hi=profile[Math.min(j+1,profile.length-1)];
-   for(let i=0;i<N;i++){
-    const ang=i*2*Math.PI/N,C=Math.cos(ang),S=Math.sin(ang),f=(v,p)=>Math.sign(v)*Math.abs(v)**p;
-    const idx=V.length/6,nz=-(hi[1]-lo[1])/Math.max(.01,hi[0]-lo[0]);
-    V.push(x+r*f(C,power),r*f(S,power),z,f(C,2-power),f(S,2-power),nz);
-    if(j){const u=idx,v=i==N-1?u-N+1:u+1;I.push(u-N,v-N,u,v-N,v,u)}
-   }
+ // 環形截面可指定前後中心與橫向寬度，對相鄰截面取切線，平滑衣褶與輪廓。
+ function lathe(name,profile,power=1,N=14,warp){
+  const first=I.length,S=V.length/8;
+  const p=(v,a)=>Math.sign(v)*Math.pow(Math.abs(v),a);
+  const sample=(j,t)=>{
+   const [z,r,x=0,w=r]=profile[j],a=t*2*Math.PI;
+   let u=x+r*p(Math.cos(a),power),v=w*p(Math.sin(a),power);
+   return warp?warp(u,v,z,a):[u,v,z]
+  };
+  for(let j=0;j<profile.length;j++)for(let i=0;i<=N;i++){
+   const t=i/N,k=V.length/8,at=sample(j,t),F=sample(j,t+.001),B=sample(j,t-.001),
+    H=sample(Math.min(profile.length-1,j+1),t),L=sample(Math.max(0,j-1),t);
+   let [a,b,c]=F.map((x,i)=>x-B[i]),[d,e,f]=H.map((x,i)=>x-L[i]);
+   if(Math.hypot(a,b,c)<.00001){a=-Math.sin(t*6.283);b=Math.cos(t*6.283)}
+   let X=b*f-c*e,Y=c*d-a*f,Z=a*e-b*d,R=Math.hypot(X,Y,Z)||1;
+   V.push(...at,t,X/R,Y/R,Z/R,profile[j][0]);
+   if(j&&i)I.push(k-N-2,k-N-1,k-1,k-N-1,k,k-1)
   }
   shapes[name]=[first*2,I.length-first]
  }
- lathe('oval',[[0,0],[.08,.54],[.26,.88],[.5,1],[.74,.88],[.92,.54],[1,0]]);
- lathe('coat',[[0,0],[.015,.95],[.13,1],[.42,.88],[.72,.99,.09],[.87,1,.13],[.95,.8,.12],[1,.4,.13],[1,0]],.84);
- lathe('tube',[[0,0],[.02,1],[.84,1],[1,.94],[1,0]],1,8);
- lathe('sleeve',[[0,0],[.035,.73],[.27,.78],[.74,1],[.92,.95],[1,0]],1,10);
- lathe('box',[[0,0],[.02,.91],[.09,1],[.91,1],[.98,.91],[1,0]],.32,16);
- lathe('face',[[0,.2,.39],[.12,.62,.17],[.43,.97],[.7,1,-.05],[.91,.7],[1,0]]);
- lathe('hair',[[0,.4,-.48],[.26,.62,-.36],[.55,.84,-.19],[.68,1],[.82,1],[.95,.7],[1,0]]);
- lathe('shoe',[[0,0],[.06,.91],[.36,1],[.6,.95,-.03],[.91,.54,-.37],[1,0,-.45]],.72);
- lathe('shadow',[[0,0],[.5,.5],[1,1]],1,24);
- return {prog,shapes,v:pBuffer(gl.ARRAY_BUFFER,new Float32Array(V)),i:pBuffer(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I)),b:gl.createBuffer()}
+ const circle=[[0,0],[.05,.43],[.15,.716],[.31,.93],[.5,1],[.69,.93],[.85,.716],[.95,.43],[1,0]];
+ lathe('oval',circle,1,14);lathe('small',circle.filter((v,i)=>![1,3,5,7].includes(i)),1,9);
+ lathe('tube',[[0,0],[.005,1],[.995,1],[1,0]],1,8);
+ lathe('box',[[0,0],[.02,.89],[.075,1],[.925,1],[.98,.89],[1,0]],.34,16);
+ lathe('shoe',[[0,0],[.06,.94],[.31,1],[.49,.98],[.6,.87,-.10],[.85,.64,-.33],[1,.47,-.42],[1,0,-.42]],.71);
+ lathe('shadow',[[0,0],[.5,.5],[1,1]],1,20);
+ lathe('face',[[0,.18,.56,.16],[.035,.37,.424,.43],[.129,.65,.225,.693],[.24,.815,.107,.865],[.37,.947,.018,.976],[.48,.948,-.014,.99],[.59,1,-.037,1],[.72,.975,-.066,.966],[.84,.841,-.097,.89],[.94,.549,-.11,.62],[1,0,-.1,0]],.92,28,(x,y,z)=>[x-(x>0?.082*Math.exp(-((z-.47)**2/.004+(Math.abs(y)-.397)**2/.047)):0),y,z]);
+ lathe('hair',[[0,.05],[.18,.76],[.43,.987],[.62,1],[.76,.94],[.875,.77],[.965,.43],[1,0]],1,32,(x,y,z,a)=>[x*(1+.015*Math.sin(9*a+z*4)),y,z+(.62+.04*Math.sin(5*a))*Math.pow(Math.max(0,x),.52)*Math.pow(1-z,1.45)]);
+ lathe('tress',[[0,.25],[.1,.58],[.25,.82],[.47,1],[.74,.87],[.94,.67],[1,.22]],1,18,(x,y,z,a)=>[x+.15*Math.sin(7*z),y*(1+.1*Math.sin(a*6)),z]);
+ const cloth=(x,y,z,a)=>{let f=1+.024*Math.sin(13*a+6*z)+.013*Math.cos(7*a-8*z);return [x*f,y*f,z+.008*Math.cos(3*a+z*1.35)]};
+ lathe('top',[[0,.1],[.01,1],[.085,1.03],[.22,.89],[.29,.925],[.37,.86],[.53,.889,.025],[.66,1.045,.114,.962],[.74,1.022,.09,1.01],[.82,.927,.07,1.04],[.903,.775,.04,1.08],[.96,.633,.034,.76],[1,.477,.031,.37],[1,0]],1,24,cloth);
+ lathe('shirt',[[0,0],[.01,1],[.17,.958],[.25,.993],[.29,.958],[.49,.956],[.67,1.07,.069],[.79,1.04,.06,1.05],[.902,.912,.057,1.096],[1,.45,.067,.38],[1,0]],1,22,cloth);
+ lathe('skirt',[[0,0],[.002,1],[.13,.983],[.32,.887],[.6,.715],[.77,.654,-.045],[.85,.607,-.045],[.975,.532],[1,.47],[1,0]],1,44,(x,y,z,a)=>{let f=1+(.021+.087*(1-z))*Math.sin(11*a+z)+.031*Math.cos(6*a+z*4);return [x*f+.09*(1-z),y*f,z+.014*(1-z)*Math.cos(5*a)]});
+ lathe('thigh',[[0,.56],[.067,.72],[.23,.786],[.5,.9],[.73,1],[.9,1.01],[1,.88]],1,14);
+ lathe('calf',[[0,.57],[.18,.60],[.38,.734,-.09],[.61,.978,-.13],[.75,1,-.104],[.91,.89],[1,.84]],1,14);
+ lathe('pant',[[0,0],[.006,.941],[.12,1],[.22,.956],[.68,.88],[.91,.87],[1,.8]],1,16,cloth);
+ lathe('arm',[[0,.63],[.25,.7],[.71,1],[.89,1.04],[1,.89]],1,12);
+ lathe('sleeve',[[0,0],[.008,1],[.4,.95],[.69,.92],[.88,.76],[1,.31],[1,0]],1,16,cloth);
+ return {prog,shapes,v:pBuffer(gl.ARRAY_BUFFER,new Float32Array(V)),i:pBuffer(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I)),b:gl.createBuffer(),ground:stoneInit()}
 }
+
+// 六排 1 m 方板，零點設在槽前緣。低解析度鏡像經柔化後疊進石材。
+function stoneInit(){
+ const prog=travelProgram(`attribute vec2 p;varying vec2 pos;uniform mat4 m;
+ void main(){pos=p;gl_Position=m*vec4(p,-.004,1.);}`,`
+ precision highp float;uniform sampler2D grain,refl;uniform vec2 res;uniform vec3 eye;varying vec2 pos;
+ void main(){
+  vec2 st=vec2(pos.x,-pos.y-.287);vec2 cell=floor(st),uv=fract(st);
+  float seed=fract(sin(dot(cell,vec2(32.37,7.31)))*947.431);
+  vec3 dir=normalize(eye-vec3(pos,0.));float distanceToEye=distance(eye,vec3(pos,0.));
+  vec3 g=texture2D(grain,st+seed*1.24).xyz;
+  vec3 h=texture2D(grain,st*.34+vec2(.08,0.)+g.rr*.016).xyz;
+  float sparkle=(g.r-.5)*.165+(h.g-.5)*.078+(g.b-.5)*.105;
+  vec3 base=vec3(.205,.218,.234)+sparkle+(seed-.5)*.041;
+  vec2 edge=min(uv,1.-uv);
+  vec2 px=max(vec2(.001),distanceToEye/(1.37*res.y)*(1.+abs(dir.xy)/max(.065,abs(dir.z))));
+  vec2 joints=1.-smoothstep(vec2(.0004),.002+px,edge);
+  vec2 amt=joints*min(vec2(1.),.005/px);
+  base*=1.-.72*max(amt.x,amt.y);
+  base+=.042*max(amt.x,amt.y)*step(.5,uv.x+uv.y);
+  float grazing=pow(1.-abs(dir.z),4.);
+  vec2 light=st+dir.xy*3.8/max(.16,dir.z);
+  float strip=pow(max(0.,cos(light.x*1.52)),18.)*pow(max(0.,cos(light.y*1.44)),5.);
+  base+=vec3(.086,.092,.105)*grazing+.07*strip;
+  base=mix(base,vec3(.116,.168,.113),.51*exp(-.65*max(st.y,0.)));
+  base*=.52+.48*smoothstep(.0,.64,st.y);
+  vec2 f=gl_FragCoord.xy/res+(g.gb-.5)*.004;
+  vec2 k=vec2(.007,.009);
+  vec4 R=texture2D(refl,f)*.24+.19*(texture2D(refl,f+k)+texture2D(refl,f-k)+texture2D(refl,f+vec2(k.x,-k.y))+texture2D(refl,f-vec2(k.x,-k.y)));
+  base+= (R.rgb-base*R.a)*(.126+.061*grazing);
+  gl_FragColor=vec4(base,1.);
+ }`);
+ const texture=()=>{let t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);return t};
+ const tex=texture(),q=rnd(374),d=new Uint8Array(512*512*4);
+ for(let j=0;j<d.length;j+=4){const a=q(),b=q();d[j]=255*a;d[j+1]=255*b;d[j+2]=255*(b>.94?1:a*.65+.161);d[j+3]=255}
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,512,512,0,gl.RGBA,gl.UNSIGNED_BYTE,d);gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+ const w=320,h=192,blur=texture(),fb=gl.createFramebuffer(),rb=gl.createRenderbuffer();
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+ for(const a of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,a,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+ gl.bindRenderbuffer(gl.RENDERBUFFER,rb);gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT16,w,h);
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,blur,0);
+ gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,rb);
+ const valid=gl.checkFramebufferStatus(gl.FRAMEBUFFER)==gl.FRAMEBUFFER_COMPLETE;
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.bindRenderbuffer(gl.RENDERBUFFER,null);
+ const strip=pBuffer(gl.ARRAY_BUFFER,new Float32Array([0,-6.287,45,-6.287,0,0,45,0]));
+ return {prog,blur,fb,valid,strip,w,h,tex}
+}
+function drawGround(G,M,e){
+ gl.useProgram(G.prog);const loc=s=>gl.getUniformLocation(G.prog,s);
+ gl.uniformMatrix4fv(loc('m'),false,M);gl.uniform3fv(loc('eye'),e);
+ gl.uniform2f(loc('res'),cv.width,cv.height);gl.uniform1i(loc('grain'),0);gl.uniform1i(loc('refl'),1);
+ gl.bindTexture(gl.TEXTURE_2D,G.tex);gl.activeTexture(gl.TEXTURE1);
+ const prev=gl.getParameter(gl.TEXTURE_BINDING_2D);gl.bindTexture(gl.TEXTURE_2D,G.blur);
+ gl.bindBuffer(gl.ARRAY_BUFFER,G.strip);gl.vertexAttribPointer(0,2,gl.FLOAT,false,8,0);
+ for(let j=1;j<6;j++)gl.disableVertexAttribArray(j);
+ gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+ for(let j=1;j<6;j++)gl.enableVertexAttribArray(j);
+ gl.bindTexture(gl.TEXTURE_2D,prev);gl.activeTexture(gl.TEXTURE0)
+}
+
+const travelColors={};
+function paint(hex){return travelColors[hex]||(travelColors[hex]=hex.match(/../g).map(x=>parseInt(x,16)/255))}
 function drawVisitors(M,e){
  if(!crowdGPU)crowdGPU=crowdInit();
- const {prog,shapes,v,i,b}=crowdGPU,groups={};
- const ink=[.115,.137,.17],white=[.92,.92,.88],metal=[.48,.52,.54],tan=[.84,.62,.46];
- const coats=[[.17,.32,.46],[.78,.43,.21],[.72,.74,.75],[.3,.49,.5],[.55,.23,.21],[.55,.59,.44],[.23,.27,.36],[.55,.32,.2],[.84,.73,.54],[.37,.53,.6],[.52,.22,.25],[.76,.77,.75]];
- const {cos,sin,PI,sqrt}=Math;
- for(const {id,x,y,face,d,look,move,bag} of itineraries(walkTime)){
-  if(x<-.9||x>46||Math.hypot(e[0]-x,e[1]-y,Math.max(0,e[2]-1.75))<.94)continue;
-  const S=[1.02,.95,1,.985,.94,1.04][id%6],C=cos(face),D=sin(face),jacket=coats[id],skin=id%3==1?[.65,.44,.31]:tan;
-  const pants=id%3==1?[.18,.24,.31]:id%3==2?[.25,.25,.255]:ink,hair=id%4==3?[.32,.285,.255]:[.14,.11,.1];
-  function part(k,color,X,Y,Z,rx,ry,L,pitch=0,alpha=1){
-   const c=cos(pitch),s=sin(pitch),h=groups[k]||(groups[k]=[]);
-   h.push(C*c*rx*S,-D*ry*S,C*s*L*S,x+(C*X-D*Y)*S,
-          D*c*rx*S,C*ry*S,D*s*L*S,y+(D*X+C*Y)*S,
-          -s*rx*S,0,c*L*S,Z*S,...color,alpha)
+ const {prog,shapes,v,i,b,ground:G}=crowdGPU,groups={};
+ const ink='26242a',white='f8f4e9',metal='a3a9b0',leather='995632',gold='dcac60';
+ const {cos,sin,PI,sqrt}=Math,t=walkTime;
+ for(const {id,x,y,face,d,look,move,gaze,chat} of itineraries(t)){
+  const range=Math.hypot(e[0]-x,e[1]-y,Math.max(0,e[2]-1.75));
+  if(x<-.32||x>45.32||range<1.12)continue;
+  let clip=M[0]*x+M[4]*y+M[8]+M[12],w0=M[3]*x+M[7]*y+M[11]+M[15];
+  if(Math.abs(clip)>w0+1.32*(Math.abs(M[0])+Math.abs(M[4])+1))continue;
+  const [S,F,hairdo,hc,sc,top,lower,style,acc,print,bag]=tours[id];
+  const skin=['f4c29f','d99a73','aa694c'][sc],hair=['261c1c','4b2a21','79482d'][hc],strap=hc===1?'69402d':'a15e35';
+  const C=cos(face),D=sin(face),phase=((d/((F?1.155:1.275)*S)+id*.327)%1+1)%1,step=phase*2*PI;
+  const swerve=sin(step)*move,bob=.026*move*sin(step-.08)**2;
+  const hip=.900+bob+.017*(1-move),topZ=hip+.54+.003*sin(t*2.6+id);
+  let frame=[0,0,0,0,0];
+  // 通用局部座標，可依軀幹、頸部或行李方向旋轉。
+  function part(k,color,X,Y,Z,rx,ry,L,pitch=0,kind=0,yaw=0,roll=0){
+   const [tx,ty,tz,turn,tilt]=frame,ca=cos(tilt),sa=sin(tilt),a=turn+face,cc=cos(a),ss=sin(a);
+   const X1=ca*X+sa*Z,wx=x+S*(C*tx-D*ty+cc*X1-ss*Y),wy=y+S*(D*tx+C*ty+ss*X1+cc*Y),wz=S*(tz+ca*Z-sa*X);
+   const U=cos(yaw),V=sin(yaw),cp=cos(pitch),sp=sin(pitch),cr=cos(roll),sr=sin(roll);
+   const h=groups[k]||(groups[k]=[]);
+   function axis(u,v,w,len){
+    let xx=cp*u+sp*w,zz=cp*w-sp*u,yy=cr*v-sr*zz,z1=sr*v+cr*zz,x1=U*xx-V*yy,y1=U*yy+V*xx;
+    const xo=ca*x1+sa*z1;return [(cc*xo-ss*y1)*S*len,(ss*xo+cc*y1)*S*len,(ca*z1-sa*x1)*S*len]
+   }
+   const A=axis(1,0,0,rx),B=axis(0,1,0,ry),E=axis(0,0,1,L);
+   h.push(A[0],B[0],E[0],wx,A[1],B[1],E[1],wy,A[2],B[2],E[2],wz,...paint(color),kind)
   }
-  function link(k,color,y,x1,z1,x2,z2,r,w=r){
-   const t=Math.atan2(x2-x1,z2-z1);
-   part(k,color,x1-.022*sin(t),y,z1-.022*cos(t),r,w,Math.hypot(x2-x1,z2-z1)+.044,t)
+  function line(k,col,X,Y,Z,U,V,W,r,ry=r,pattern=0,pad=.004){
+   const dx=U-X,dy=V-Y,dz=W-Z,len=Math.max(.0001,Math.hypot(dx,dy,dz));
+   part(k,col,X-dx*pad/len,Y-dy*pad/len,Z-dz*pad/len,r,ry,len+2*pad,Math.atan2(Math.hypot(dx,dy),dz),pattern,Math.atan2(dy,dx))
   }
-  const phase=((d/(1.27*S)+id*.321)%1+1)%1,bob=.026*move*sin(2*PI*phase)**2;
-  const hip=.903+bob+.046*(1-move),top=hip+.535,breath=look*.004*sin(3*walkTime);
-  part('shadow',[.09,.14,.17],0,0,.003,.71,.39,.0006,0,-.31);
-  part('oval',pants,0,0,hip-.105,.114,.167,.21);
-  part('coat',jacket,0,0,hip-.034,.134,.203,.59,.049);
-  part('tube',skin,.045,0,top-.015,.06,.061,.139,-.065);
-  part('oval',jacket,.035,0,top-.031,.104,.122,.092);
-  part('tube',metal,.136,0,hip+.02,.004,.004,.414,.067);
-  const nod=-.135*look-.06*look*sin(1.46*walkTime+id)+.02*sin(phase*2*PI),chin=top+.077+breath;
-  part('face',skin,.052,0,chin,.097,.081,.229,nod);
-  part('hair',hair,.041,0,chin+.009,.106,.088,.239,nod);
-  part('oval',skin,.148+.105*nod,0,chin+.071,.017,.016,.045,nod);
-  if(id%3==2)part('oval',hair,-.053,0,chin+.073,.061,.06,.113);
-  if(id%3!=0){
-   part('box',ink,-.15,0,hip+.073,.083,.147,.397,.06);
-   part('box',jacket.map(x=>x*.62),-.231,0,hip+.122,.024,.126,.24,.04);
+  const skirt=style==='dress'||style==='midi',wide=style==='wide',short=style==='short',sideHip=.017*swerve,waist=hip+.126;
+  const swivel=.095*cos(step)*move+gaze*.19;
+  part('shadow','070a0b',.08,.065,.0003,.99,.55,.0002,0,-.43);
+  part('shadow','111619',.19,.18,.0002,1.11,.74,.0002,0,-.19);
+  if(!skirt)part('oval',lower,0,sideHip,hip-.088,.108,F?.144:.155,.196);
+  const width=F?.157:.184;
+  for(const side of [-1,1]){
+   const p=(phase+(side>0?.5:0))%1,u=sat((p-.55)/.45);
+   const ax=(.275-p+u*u*(3-2*u))*(F?1.155:1.275)*move+side*.071*(1-move),az=.083+.101*sin(PI*u)**2*move;
+   const dz=hip-az,r=Math.hypot(ax,dz),h=sqrt(Math.max(.00001,.425**2-r*r/4));
+   const kx=ax*.5+dz*h/r,kz=(hip+az)*.5+ax*h/r;
+   const ly=side*(F?.079:.091),ky=ly+sideHip*.42,ay=ly+(1-move)*side*.035;
+   const bare=short||skirt,leg=bare?skin:lower;
+   line('calf',leg,ax,ay,az,skirt?ax*.47+kx*.42:kx,ky,skirt?kz-.094:kz,bare?.057:.069,bare?.053:.063,0,.014);
+   if(!skirt)line('thigh',leg,kx,ky,kz,0,ly+sideHip,hip,F?.089:.096,F?.081:.091,0,.022);
+   if(!skirt)part('oval',leg,kx,ky,kz-.056,bare?.055:.068,bare?.052:.062,.12);
+   if(wide)line('pant',lower,ax,ay,az+.015,kx,ky,kz+.045,.088,.084);
+   if(short||wide)line('pant',lower,kx*(short?.68:1),ky,kz+(short?.128:0),0,ly+sideHip,hip,.102,.089);
+   if(skirt)line('calf',skin,ax*.47+kx*.42,ky,kz-.094,kx*.38,ky,kz+.112,.054,.048,0,.017);
+   const toe=Math.max(0,sin(2*PI*u))*.35*move;
+   part('shoe',id%7===4?'5c443a':white,ax+.042,ay,az-.074,.121,.048,.093,toe);
+   part('box','ede6da',ax+.042,ay,az-.082,.119,.049,.023,toe);
+   part('box',id%2?lower:'bf997c',ax+.023,ay,az-.056,.046,.049,.012,toe-.19);
+   part('tube',white,ax,ay,az-.024,.034,.035,.061);
+   part('shadow','08090c',ax+.042,ay,.002,.218,.102,.0002,0,-.81+.52*sin(PI*u));
+  }
+  if(skirt){
+   const len=style==='midi'?.677:.635+.077*(id%2);
+   part('skirt',lower,-.032*move*cos(step*2),sideHip,waist-len,.36,.298,len+.03,.038*move*cos(step*2),style==='dress'?print:0,.08*swerve)
+  }
+  frame=[0,sideHip,hip,swivel,.041];
+  const base=F?.077:-.035;
+  part(F?'top':'shirt',top,0,0,base,F?.121:.137,width,.565-base,0,print||9);
+  if(F){
+   part('tube',style==='dress'?strap:lower,0,0,.086,.128,.165,.04);
+   part('box',gold,.129,0,.092,.007,.019,.022);
+   if(skirt)part('tube',lower,0,0,.059,.134,.164,.036);
+  }
+  
+  part('tube',skin,.009,0,.516,F?.043:.051,F?.044:.053,.139,-.03,10);
+  part('tube',top,.005,0,.548,F?.06:.075,F?.069:.08,.021);
+  if(acc==='pack'){
+   part('box',id%2?'ab6f44':'3f5357',-.163,0,.098,.077,.133,.382,.048);
+   part('box',strap,-.238,0,.138,.031,.113,.167);
+   for(const a of [-1,1]){
+    line('tube',strap,.115,a*.088,.207,.134,a*.102,.38,.012,.018);
+    line('tube',strap,.134,a*.102,.38,.074,a*.114,.525,.016);
+    line('tube',strap,.074,a*.114,.525,-.13,a*.115,.48,.015)
+   }
+  }else if(acc==='sling'||acc==='tote'){
+   const tote=acc==='tote',sy=tote?-.189:-.119;
+   const purse=tote?'dcc297':strap;
+   const xx=tote?.076:.137;
+   part('box',purse,xx,sy,tote?-.101:-.015,tote?.105:.059,tote?.058:.106,tote?.277:.145,.02,0,tote?-.12:-.61);
+   if(!tote){
+    line('tube',strap,-.04,.114,.527,.091,.107,.521,.011);
+    line('tube',strap,.088,.107,.52,.166,.046,.383,.013);
+    line('tube',strap,.166,.046,.383,.155,sy,.1,.012);
+    line('tube',strap,-.05,.114,.527,-.13,.04,.368,.012);
+    line('tube',strap,-.13,.04,.368,-.11,-.116,.144,.011);
+    line('tube',strap,-.11,-.116,.144,.126,sy,.058,.011);
+    part('small',gold,.182,sy-.033,.046,.01,.012,.022)
+   }else{
+    for(const a of [-1,1])line('tube',strap,xx+.07*a,sy,.16,.019,-.139,.52,.01);
+    part('tube',strap,xx,sy,.143,.113,.067,.018)
+   }
   }
   for(const side of [-1,1]){
-   part('oval',hair,.138+.121*nod,side*.034,chin+.114,.006,.009,.009);
-   part('oval',skin,.029,side*.079,chin+.075,.02,.012,.049);
-   if(id%3!=0){
-    link('tube',ink,side*.119,.098,hip+.115,.148,hip+.38,.015,.021);
-    link('tube',ink,side*.119,.148,hip+.38,.124,hip+.529,.02,.021);
-    link('tube',ink,side*.119,.099,hip+.529,-.119,hip+.483,.016,.021)
-   }
-   const p=(phase+(side==1?.5:0))%1,u=sat((p-.54)/.46);
-   // 支撐期腳掌鎖定地面，擺動期經平滑插值抬腳，兩節腿用膝關節反解。
-   const ax=(.27-p+u*u*(3-2*u))*1.27*move+side*.048*(1-move),az=.092+.114*sin(PI*u)**2*move;
-   const dz=hip-az,r=Math.max(.001,Math.hypot(ax,dz)),h=sqrt(Math.max(.00012,.438**2-r*r/4));
-   const kx=ax*.5+dz*h/r,kz=(hip+az)*.5+ax*h/r;
-   link('sleeve',pants,side*.094,kx,kz,0,hip,.098,.084);
-   link('sleeve',pants,side*.094,ax,az,kx,kz,.077,.067);
-   part('oval',pants,kx,side*.094,kz-.068,.076,.065,.144);
-   part('shoe',id%2?ink:[.32,.255,.217],ax+.047,side*.094,az-.09,.132,.058,.111);
-   part('box',white,ax+.047,side*.094,az-.092,.129,.056,.025);
-   part('shadow',[.085,.105,.135],ax+.045,side*.094,.004,.226,.112,.0006,0,-.34+.17*sin(PI*u));
-   const pull=bag&&side==-1,sy=side*.21,sw=-.40*move*cos(p*2*PI),ex=pull?-.104:.03+.298*sin(sw-.14),ez=top-.283+.26*(1-cos(sw-.12));
-   const hx=pull?-.23:ex+.279*sin(sw+.36),hz=pull?.871:ez-.275*cos(sw+.36);
-   link('sleeve',jacket,sy,ex,ez,.027,top-.026,.073,.07);
-   link('sleeve',jacket,sy*.99,hx,hz,ex,ez,.059,.054);
-   part('oval',skin,hx,sy,hz-.094,.042,.034,.122);
-   if(pull){
-    const col=id%2?[.37,.415,.51]:[.685,.36,.185],by=-.312;
-    for(const s of [-1,1]){
-     part('oval',ink,-.778,by+s*.121,.002,.043,.028,.08);
-     link('tube',ink,by+s*.121,-.778,.048,-.748,.133,.023);
-     link('tube',metal,by+s*.059,-.487,.48,hx,hz-.018,.009)
+   const pull=bag&&side===1,sy=side*(width+.027),sw=-.38*side*move*cos(step+PI);
+   const elbowX=pull?-.108:.018+.285*sin(sw-.15),elbowZ=.238+.26*(1-cos(sw-.1));
+   const gest=!pull&&side===1?Math.max(0,chat*.92+.28*sin(t*3+id)-.36):0;
+   const bend=sw+.28+gest*1.83;
+   const hx=pull?-.202:elbowX+.252*sin(bend),hz=pull?-.012:elbowZ-.252*cos(bend);
+   const ey=sy*1.11,hy=sy*(gest?.9:1.13);
+   line('arm',skin,elbowX,ey,elbowZ,elbowX*.43+.004,sy*1.04,.40+.104*(1-cos(sw)),F?.046:.056,F?.043:.052,0,.005);
+   line('arm',skin,hx,hy,hz,elbowX,ey,elbowZ,F?.042:.05,F?.038:.046,9,.003);
+   part('oval',skin,elbowX,ey,elbowZ-.042,.043,.04,.084);
+   line('sleeve',top,elbowX*.55,sy*1.07,.345+.14*(1-cos(sw)),.004,sy*.81,.541,F?.069:.078,F?.065:.077,print===1?1:0);
+   const finger=pull?-.2:bend*.86;
+   if(range<10&&!pull){
+    for(let j=-1;j<3;j++){
+     const px=hx+.052*sin(finger)+(j-.5)*.012*cos(finger),pz=hz-.052*cos(finger)+(j-.5)*.012*sin(finger);
+     const L=.071-.006*Math.abs(j);
+     line('small',skin,px,hy,pz,px+L*sin(finger),hy-.013*side,pz-L*cos(finger),.007,.009);
     }
-    part('box',ink,hx,by,hz-.037,.024,.122,.033);
-    part('box',col,-.765,by,.112,.12,.174,.531,.58);
-    for(const offset of [-.085,0,.085])part('tube',col.map(x=>x*.78),-.823,by+offset,.229,.008,.008,.396,.58);
-    part('box',ink,-.63,by,.317,.123,.177,.024,.58);
-    part('shadow',[.1,.14,.16],-.731,by,.003,.314,.24,.0006,0,-.33)
+   }
+   if(side<0&&id%2===0)line('tube',strap,hx,hy,hz,hx*.92+elbowX*.08,hy,hz+.019,.028);
+   line('oval',skin,hx+.081*sin(finger),hy,hz-.081*cos(finger),hx,hy,hz,.031,.021,0,.01);
+   part('small',skin,hx+.027,hy-.011*side,hz-.063,.018,.017,.051);
+   if(pull){
+    const tx=-.67,ty=.232;
+    for(const sd of [-1,1]){
+     part('small',ink,tx,ty+sd*.116,.004-hip,.036,.024,.073);
+     line('tube',metal,tx+.199,ty+sd*.047,.519-hip,hx,hy+sd*.047,hz-.036,.008);
+     line('tube',ink,tx,ty+sd*.116,.04-hip,tx+.027,ty+sd*.116,.107-hip,.017)
+    }
+    line('tube',ink,hx,hy-.077,hz-.036,hx,hy+.077,hz-.036,.016);
+    part('box',bag,tx-.026,ty,.112-hip,.109,.167,.538,.495,7);
+    for(const side of [-1,1])for(let j=-1;j<=1;j++)part('tube',bag,tx+.009+.047*j,ty+side*.162,.178-hip,.006,.007,.407,.495);
+    part('box',ink,tx+.013,ty,.182-hip,.111,.17,.013,.495);
+    part('box',ink,tx+.191,ty,.508-hip,.111,.17,.014,.495);
+    const frame0=frame;frame=[0,0,0,0,0];part('shadow','161719',tx-.033,ty,.002,.31,.261,.0001,0,-.56);frame=frame0
    }
   }
- }
- gl.useProgram(prog);gl.uniformMatrix4fv(gl.getUniformLocation(prog,'m'),false,M);
- gl.bindBuffer(gl.ARRAY_BUFFER,v);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,i);
- for(let j=0;j<2;j++)gl.vertexAttribPointer(j,3,gl.FLOAT,false,24,j*12);
- inst.vertexAttribDivisorANGLE(2,1);gl.bindBuffer(gl.ARRAY_BUFFER,b);
- const factors=[gl.BLEND_SRC_RGB,gl.BLEND_DST_RGB,gl.BLEND_SRC_ALPHA,gl.BLEND_DST_ALPHA].map(p=>gl.getParameter(p)),write=gl.getParameter(gl.DEPTH_WRITEMASK);
- const names=Object.keys(groups),data=new Float32Array(names.flatMap(n=>groups[n]));
- gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
- let offset=0;
- for(const n of names){
-  const [start,count]=shapes[n],amount=groups[n].length/16;
-  if(n=='shadow'){
-   gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false)
+
+  const theta=swivel+gaze*.83+.04*sin(t*2.34+id);
+  const nod=-.17*look+.025*sin(step)+.048*sin(3*t+id)*chat+.018;
+  frame=[.046,sideHip,topZ+.057,theta,nod];
+  const W=F?.077:.084;
+  part('face',skin,0,0,0,.099,W,.226,0,8);
+  part('hair',hair,-.018,0,.021,.107,W*1.15,.224,-.022,5);
+  if(hairdo===1||hairdo===3){
+   const length=hairdo===3?.334:.214;
+   for(let j=-2;j<=2;j++)part('tress',hair,-.119+.011*Math.abs(j),j*.033,.177-length,.041,.047,length,.136+.04*sin(t*3+j),5);
   }
-  for(let j=0;j<4;j++)gl.vertexAttribPointer(j+2,4,gl.FLOAT,false,64,offset+j*16);
-  inst.drawElementsInstancedANGLE(gl.TRIANGLES,count,gl.UNSIGNED_SHORT,start,amount);
-  if(n=='shadow'){gl.disable(gl.BLEND);gl.depthMask(write);gl.blendFuncSeparate(...factors)}
-  offset+=amount*64
+  if(hairdo===2){
+   part('oval',hair,-.114,0,.126,.046,.051,.084,0,5);
+   part('tress',hair,-.198+.02*sin(step*2),.031*swerve,-.124,.041,.057,.311,.26,5);
+   part('small',strap,-.144,0,.134,.027,.043,.034)
+  }
+  if(hairdo===4)part('oval',hair,-.067,0,.181,.061,.057,.099,0,5);
+  for(const sd of [-1,1]){
+   part('small',skin,-.007,sd*W,.063,.019,.012,.051);
+   if(F)part('small',gold,-.002,sd*(W+.006),.058,.005,.005,.012);
+   if(hairdo===3||hairdo===1)part('tress',hair,-.017,sd*(W-.006),hairdo===1?-.022:-.129,.056,.034,hairdo===1?.216:.32,.161,5);
+   part('oval',hair,.056,sd*.05,.127,.042,.036,.102,-.49,5);
+   if(hairdo===3||hairdo===1)part('tress',hair,.053,sd*.069,hairdo===3?-.104:.017,.029,.021,hairdo===3?.29:.161,-.053,5);
+  }
+  if(acc==='hat'){
+   part('tube','e4c48c',-.012,0,.176,.185,.176,.012,-.052,6);
+   part('box','e3bf86',-.018,0,.178,.113,.106,.088,-.037,6);
+   part('tube','734330',-.014,0,.184,.119,.109,.023,-.037)
+  }
+  if(range<15){
+   const close=sat((cos((t+id*8)*1.8)-.991)*130),sm=chat*(.58+.28*sin(7.8*t+id))+.3;
+   for(const sd of [-1,1]){
+    const yy=sd*.031,ex=.082,ey=.101;
+    part('small','aa624b',ex-.003,yy,ey-.006,.007,.017,.015,0,0,.32*sd);
+    if(close<.87){
+     part('oval','f9ebd9',ex+.001,yy,ey-.004,.005,.014,.0085*(1-close),0,0,.32*sd);
+     part('small','3c2920',ex+.006,yy,ey-.005,.003,.0058,.010*(1-close),0,0,.32*sd);
+     part('small',white,ex+.009,yy-.001,ey,.0009,.0014,.0022);
+    }
+    line('tube','4c2821',.09,sd*.018,.104-close*.004,.084,sd*.032,.106-close*.005,.0014);
+    line('tube','4c2821',.084,sd*.032,.106-close*.005,.075,sd*.047,.102-close*.004,.0013);
+    line('oval',hair,.095,sd*.015,.12,.085,sd*.04,.124+sm*.002,.0031,.0027,0,.001);
+    line('oval',hair,.085,sd*.04,.124+sm*.002,.074,sd*.052,.118,.0026,.0022,0,.001);
+    part('small',skin,.096,sd*.008,.066,.007,.008,.011);
+    part('small','864737',.101,sd*.007,.065,.002,.003,.003);
+   }
+   part('oval',skin,.103,0,.068,.009,.011,.048,-.295);
+   part('small',skin,.103,0,.067,.009,.011,.016);
+   const lip=F?'ae4e47':'9d594a';
+   for(const sd of [-1,1]){
+    const z=.047+.006*sm;
+    line('oval',lip,.093,0,.048,.088,sd*.020,z,.0036,.0034,0,0);
+    line('oval',lip,.092,0,.042-.002*sm,.088,sd*.020,z,.0034,.0032,0,0)
+   }
+   part('small','793d35',.093,0,.042-.002*sm,.002,.018,.006+.002*sm);
+   if(sm>.54)part('small','f4e5d4',.095,0,.044-.002*sm,.0015,.015,.003);
+  }
  }
- animateVisitors()
+ const names=Object.keys(groups),data=new Float32Array(names.flatMap(n=>groups[n]));
+ const factors=[gl.BLEND_SRC_RGB,gl.BLEND_DST_RGB,gl.BLEND_SRC_ALPHA,gl.BLEND_DST_ALPHA].map(p=>gl.getParameter(p)),write=gl.getParameter(gl.DEPTH_WRITEMASK);
+ gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+ inst.vertexAttribDivisorANGLE(2,1);
+ function batch(mirror){
+  gl.useProgram(prog);gl.uniformMatrix4fv(gl.getUniformLocation(prog,'m'),false,M);
+  gl.uniform1f(gl.getUniformLocation(prog,'mirror'),mirror);
+  gl.bindBuffer(gl.ARRAY_BUFFER,v);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,i);
+  for(let j=0;j<2;j++)gl.vertexAttribPointer(j,4,gl.FLOAT,false,32,j*16);
+  gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  let offset=0;
+  for(const n of names){
+   const [start,count]=shapes[n],amount=groups[n].length/16;
+   if(n=='shadow'&&mirror<0){offset+=amount*64;continue}
+   if(n=='shadow'){gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ZERO,gl.ONE);gl.depthMask(false)}
+   for(let j=0;j<4;j++)gl.vertexAttribPointer(j+2,4,gl.FLOAT,false,64,offset+j*16);
+   inst.drawElementsInstancedANGLE(gl.TRIANGLES,count,gl.UNSIGNED_SHORT,start,amount);
+   if(n=='shadow'){gl.disable(gl.BLEND);gl.depthMask(write);gl.blendFuncSeparate(...factors)}
+   offset+=amount*64
+  }
+ }
+ if(G.valid){
+  const clear=gl.getParameter(gl.COLOR_CLEAR_VALUE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,G.fb);gl.viewport(0,0,G.w,G.h);gl.clearColor(0,0,0,0);gl.clear(16640);
+  batch(-1);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,cv.width,cv.height);gl.clearColor(...clear)
+ }
+ drawGround(G,M,e);batch(1);animateVisitors()
 }
+
 const cv=document.getElementById('c'),gl=cv.getContext('webgl',{antialias:true,preserveDrawingBuffer:true});
 const VS='attribute vec3 p,n;uniform mat4 m;varying vec3 v;void main(){v=n;gl_Position=m*vec4(p,1.);}';
 const FS='precision mediump float;varying vec3 v;uniform vec4 c;void main(){vec3 n=normalize(v);float l=.55+.3*max(dot(n,normalize(vec3(-.4,-.8,.6))),0.)+.2*abs(n.z);gl_FragColor=vec4(c.rgb*l,c.a);}';
@@ -447,7 +727,7 @@ function draw(){build(side);const d=Math.min(devicePixelRatio||1,2),w=cv.clientW
  gl.viewport(0,0,w,h);gl.clearColor(.914,.925,.937,1);gl.clear(16640);gl.enable(gl.DEPTH_TEST);const MV=mul(P,V);gl.uniformMatrix4fv(uM,false,MV);if(pl&&side=="n4f"){plantDraw(MV,e);gl.uniformMatrix4fv(uM,false,MV)}
  for(const pass of[0,1])for(const l in LY){const a=LY[l][2]||1;if(!on[l]||(a<1)!=pass)continue;const[b,c]=G[side][l];if(!c)continue;gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.enableVertexAttribArray(aP);gl.vertexAttribPointer(aP,3,gl.FLOAT,false,24,0);gl.enableVertexAttribArray(aN);gl.vertexAttribPointer(aN,3,gl.FLOAT,false,24,12);gl.uniform4f(uC,...(l=='GW_CELL'&&pl&&side=='n4f'&&inst?[.045,.075,.04]:LY[l][1]),a);if(a<1){gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA)}else gl.disable(gl.BLEND);gl.drawArrays(gl.TRIANGLES,0,c)}}
 const bar=document.getElementById('bar');
-function ui(){document.getElementById('t').textContent='室內垂直綠牆 '+SD[side][0];document.getElementById('ver').textContent='依圖面 '+VER[side]+'，'+UPD+' 更新'+(pl&&side=='n4f'?'。植栽為內部模擬的立體示意（方案 '+pl+' '+PN[pl]+'），未送審、未核定，品種、數量與突出量未定'+(visitors?'。旅客為示意，人數、動線與走道寬度未依現場':''):'');const sc=[...bar.children].map(d=>d.scrollLeft);bar.textContent='';const R=[0,1,2].map(()=>bar.appendChild(document.createElement('div')));let g=0;
+function ui(){document.getElementById('t').textContent='室內垂直綠牆 '+SD[side][0];document.getElementById('ver').textContent='依圖面 '+VER[side]+'，'+UPD+' 更新'+(pl&&side=='n4f'?'。植栽為內部模擬的立體示意（方案 '+pl+' '+PN[pl]+'），未送審、未核定，品種、數量與突出量未定'+(visitors?'。旅客為示意，人數與動線未依現場，廊道寬約 6 m（估值）':''):'');const sc=[...bar.children].map(d=>d.scrollLeft);bar.textContent='';const R=[0,1,2].map(()=>bar.appendChild(document.createElement('div')));let g=0;
  const add=(h,p,f,c)=>{const b=document.createElement('button');b.innerHTML=h;if(p!=null)b.setAttribute('aria-pressed',p);if(c)b.className=c;b.onclick=()=>{f();draw();ui()};R[g].append(b)};
  for(const k in SD)add(SD[k][0],side==k,()=>{side=k;yaw=-.55;pit=.28;dist=0;T=mid()},'side');
  g=1;if(side=='n4f'&&inst)for(const k in PN)add('植栽 '+k+' '+PN[k],pl==k,()=>{pl=pl==k?0:+k},'side');visitorButtons(add);if(side=='n4f'&&pl)add('看層次',null,()=>{yaw=-1.1;pit=.1;dist=4.6;T=[3,-.3,1.45]});add('正面',null,()=>{yaw=0;pit=0;dist=0;T=mid()});add('斜角',null,()=>{yaw=-.55;pit=.28;dist=0;T=mid()});if(DATA.M[side].parts.some(p=>p[0]=='GW_LIGHT_T1'))add('看燈架',null,()=>{yaw=-.95;pit=-.12;dist=7;T=[4,-1.1,4.6]});add('側面近看',null,()=>{yaw=-1.35;pit=.12;dist=2.6;T=[.2,-.2,.75]});
